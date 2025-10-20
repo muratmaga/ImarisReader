@@ -74,6 +74,20 @@ class ImarisReaderWidget(ScriptedLoadableModuleWidget, slicer.util.VTKObservatio
     fileInputFormLayout.addRow("Resolution:", self.resolutionSelector)
 
     #
+    # Options Area
+    #
+    optionsCollapsibleButton = ctk.ctkCollapsibleButton()
+    optionsCollapsibleButton.text = "Options"
+    self.layout.addWidget(optionsCollapsibleButton)
+    optionsFormLayout = qt.QFormLayout(optionsCollapsibleButton)
+
+    # Split Channels Checkbox
+    self.splitChannelsCheckBox = qt.QCheckBox()
+    self.splitChannelsCheckBox.checked = False
+    self.splitChannelsCheckBox.toolTip = "Create individual scalar volumes for each channel in a folder hierarchy."
+    optionsFormLayout.addRow("Split Channels:", self.splitChannelsCheckBox)
+
+    #
     # Load Button
     #
     self.applyButton = qt.QPushButton("Load Volume")
@@ -133,6 +147,7 @@ class ImarisReaderWidget(ScriptedLoadableModuleWidget, slicer.util.VTKObservatio
 
     # Get values from the UI
     enableScreenshotsFlag = self.enableScreenshotsFlagCheckBox.checked
+    splitChannels = self.splitChannelsCheckBox.checked
     filePath = self.inputFileSelector.currentPath
     selectedResolutionIndex = self.resolutionSelector.currentIndex
 
@@ -141,7 +156,7 @@ class ImarisReaderWidget(ScriptedLoadableModuleWidget, slicer.util.VTKObservatio
         return
 
     try:
-        logic.run(filePath, enableScreenshotsFlag, selectedResolutionIndex)
+        logic.run(filePath, enableScreenshotsFlag, selectedResolutionIndex, splitChannels)
         slicer.util.showStatusMessage(f"Successfully imported {filePath}", 3000)
     except Exception as e:
         slicer.util.errorDisplay("Failed to compute results: " + str(e))
@@ -163,27 +178,33 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
     """
     ims_file = ims(ims_filepath)
     resolutions = []
-    level = 0
-    while True:
-        # The library uses a tuple key: (resolution, timepoint, channel, property)
-        res_key = (level, 0, 0, 'resolution')
-        shape_key = (level, 0, 0, 'shape')
-        if res_key in ims_file.metaData:
-            resolutions.append({
-                'level': level,
-                'resolution': ims_file.metaData[res_key],
-                'shape': ims_file.metaData[shape_key]
-            })
-            level += 1
-        else:
-            break
+    
+    # Get resolution levels from the ims object properties
+    num_resolutions = ims_file.ResolutionLevels
+    
+    for level in range(num_resolutions):
+        # Use the ims object's shape property to get full shape info
+        # Shape is (TimePoints, Channels, Z, Y, X)
+        resolutions.append({
+            'level': level,
+            'num_channels': ims_file.Channels,
+            'num_timepoints': ims_file.TimePoints,
+            'shape': ims_file.shape  # Full shape at resolution 0
+        })
+    
     return resolutions
 
-  def add_image_as_volume_node(self, image_array, node_name, spacing, origin):
+  def add_image_as_volume_node(self, image_array, node_name, spacing, origin, is_vector=False, parent_folder=None):
     """
     Creates a new volume node, populates it, and sets its spacing and origin.
+    For multichannel data, creates a vector volume node (RGBA).
+    Optionally adds the node to a parent folder hierarchy.
     """
-    v_node = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLScalarVolumeNode')
+    if is_vector:
+        v_node = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLVectorVolumeNode')
+    else:
+        v_node = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLScalarVolumeNode')
+    
     v_node.SetName(node_name)
     
     slicer.util.updateVolumeFromArray(v_node, image_array)
@@ -191,6 +212,14 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
     # Slicer expects spacing in (X, Y, Z) order
     v_node.SetSpacing(spacing)
     v_node.SetOrigin(origin)
+    
+    # Add to folder hierarchy if specified
+    if parent_folder is not None:
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        itemID = shNode.GetItemByDataNode(v_node)
+        shNode.SetItemParent(itemID, parent_folder)
+    
+    return v_node
 
   def takeScreenshot(self,name,description,type=-1):
     slicer.util.delayDisplay('Take screenshot %s\nPress OK to continue' % name)
@@ -202,29 +231,42 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
     annotationLogic = slicer.modules.annotations.logic()
     annotationLogic.CreateSnapShot(name, description, type, 1, imageData)
 
-  def run(self, input_h5, enableScreenshots=False, resolutionLevelIndex=0):
+  def run(self, input_h5, enableScreenshots=False, resolutionLevelIndex=0, splitChannels=False):
     """
-    Run the actual algorithm using the imaris-ims-file-reader library for metadata
-    and h5py for direct data access to bypass bugs in the reader library.
+    Run the actual algorithm using the imaris-ims-file-reader library with pure numpy syntax.
+    Loads multichannel images as RGBA volumes in Slicer.
+    If splitChannels is True, creates individual scalar volumes for each channel in a folder hierarchy.
     """
     logging.info('Processing started')
 
+    # Open the IMS file using the ims library
     ims_file = ims(input_h5)
-    h5_file = ims_file.hf # Get the underlying h5py file object
+    h5_file = ims_file.hf # Get the underlying h5py file object for metadata
     
-    # --- Extract metadata for the selected resolution using the library ---
+    # Get basic properties from the ims object
+    num_channels = ims_file.Channels
+    num_timepoints = ims_file.TimePoints
+    
+    logging.info(f"IMS file properties:")
+    logging.info(f"  Resolution Levels: {ims_file.ResolutionLevels}")
+    logging.info(f"  Time Points: {num_timepoints}")
+    logging.info(f"  Channels: {num_channels}")
+    logging.info(f"  Shape (T, C, Z, Y, X): {ims_file.shape}")
+    logging.info(f"  Data type: {ims_file.dtype}")
+    
+    # --- Extract spacing from metadata ---
     res_key = (resolutionLevelIndex, 0, 0, 'resolution')
-    shape_key = (resolutionLevelIndex, 0, 0, 'shape')
-    spacing_zyx = ims_file.metaData[res_key]
-    shape_tczyx = ims_file.metaData[shape_key]
-    
-    # Slicer uses (X, Y, Z) order, so we need to reverse it.
-    spacing_xyz = (spacing_zyx[2], spacing_zyx[1], spacing_zyx[0])
+    if res_key in ims_file.metaData:
+        spacing_zyx = ims_file.metaData[res_key]
+        # Slicer uses (X, Y, Z) order, so we need to reverse it
+        spacing_xyz = (spacing_zyx[2], spacing_zyx[1], spacing_zyx[0])
+    else:
+        logging.warning(f"Could not find spacing for resolution {resolutionLevelIndex}, using (1, 1, 1)")
+        spacing_xyz = (1.0, 1.0, 1.0)
     
     # --- Get Origin, defaulting to (0,0,0) ---
     origin_xyz = [0.0, 0.0, 0.0] 
     try:
-        # Using Res0 as the most likely place for this metadata
         res0_group = h5_file['DataSet/ResolutionLevel 0/TimePoint 0/Channel 0']
         for item in res0_group.values():
             if isinstance(item, h5py.Dataset) and 'ExtMin' in item.attrs:
@@ -234,34 +276,97 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
     except Exception as e:
         logging.warning(f"Could not read origin from IMS file, defaulting to (0,0,0). Error: {e}")
 
-    # --- Read Data Directly with h5py, bypassing the buggy slicer in the library ---
-    num_channels = shape_tczyx[1]
-    for channel_index in range(num_channels):
-        # Construct the path to the dataset within the HDF5 file
-        res_string = f"ResolutionLevel {resolutionLevelIndex}"
-        tp_string = "TimePoint 0" # Assuming first time point
-        ch_string = f"Channel {channel_index}"
+    # --- Create folder structure if splitChannels is enabled ---
+    parent_folder = None
+    if splitChannels:
+        # Get the base filename without extension
+        base_filename = os.path.splitext(os.path.basename(input_h5))[0]
+        folder_name = f"{base_filename}_res{resolutionLevelIndex}"
         
-        # Find the actual dataset name ('Data' or similar) inside the channel group
-        channel_group_path = f'DataSet/{res_string}/{tp_string}/{ch_string}'
-        channel_group = h5_file[channel_group_path]
-        
-        dataset = None
-        for item in channel_group.values():
-            if isinstance(item, h5py.Dataset):
-                dataset = item
-                break
-        
-        if dataset is None:
-            raise ValueError(f"Could not find a dataset within the HDF5 group: {channel_group_path}")
+        # Create a folder in the Subject Hierarchy
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        sceneItemID = shNode.GetSceneItemID()
+        parent_folder = shNode.CreateFolderItem(sceneItemID, folder_name)
+        logging.info(f"Created folder: {folder_name}")
 
-        # Read the data as a numpy array
-        channel_data_zyx = np.asarray(dataset)
-        
-        node_name = f"Channel_{channel_index}-res_{resolutionLevelIndex}"
-        
-        self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz)
-
+    # --- Extract data at the specified resolution using pure numpy indexing ---
+    # Using ims array indexing: ims_file[resolution, timepoint, channel, z, y, x]
+    # For all channels at timepoint 0: ims_file[resolution, 0, :, :, :, :]
+    # This returns shape (Channels, Z, Y, X)
+    
+    timepoint = 0  # Use first timepoint
+    
+    logging.info(f"Extracting data at resolution {resolutionLevelIndex}, timepoint {timepoint}")
+    
+    # Extract all channels at once using numpy slicing
+    # Syntax: ims_file[resolution, timepoint, :, :, :, :]
+    all_channels_data = ims_file[resolutionLevelIndex, timepoint, :, :, :, :]
+    
+    # Handle dimensionality: ensure we always have 4D array (C, Z, Y, X)
+    # For single channel, the ims library may return 3D array (Z, Y, X) instead of (1, Z, Y, X)
+    if all_channels_data.ndim == 3:
+        # Add channel dimension for single channel data
+        all_channels_data = np.expand_dims(all_channels_data, axis=0)
+        logging.info(f"Added channel dimension to single-channel data")
+    
+    logging.info(f"Extracted data shape (C, Z, Y, X): {all_channels_data.shape}")
+    
+    if splitChannels:
+        # Split channels mode - create individual scalar volumes for each channel
+        logging.info(f"Split Channels mode: Creating {num_channels} individual scalar volumes")
+        for ch_idx in range(num_channels):
+            # Extract individual channel using numpy slicing
+            # Syntax: ims_file[resolution, timepoint, channel_index, :, :, :]
+            channel_data_zyx = ims_file[resolutionLevelIndex, timepoint, ch_idx, :, :, :]
+            
+            node_name = f"Channel_{ch_idx}"
+            self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, 
+                                         is_vector=False, parent_folder=parent_folder)
+            logging.info(f"Created scalar volume for channel {ch_idx}: {node_name}")
+    
+    else:
+        # Normal mode - create RGBA or scalar volumes based on channel count
+        if num_channels == 1:
+            # Single channel - create scalar volume
+            channel_data_zyx = all_channels_data[0, :, :, :]  # Remove channel dimension
+            node_name = f"IMS_Volume_res{resolutionLevelIndex}"
+            self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, is_vector=False)
+            logging.info(f"Created scalar volume: {node_name}")
+            
+        elif num_channels <= 4:
+            # Multi-channel (2-4 channels) - create vector volume (RGBA)
+            # Slicer vector volumes expect shape (Z, Y, X, Components)
+            # We need to transpose from (C, Z, Y, X) to (Z, Y, X, C)
+            vector_data = np.transpose(all_channels_data, (1, 2, 3, 0))
+            
+            # If we have fewer than 4 channels, pad with zeros to make RGBA
+            if num_channels < 4:
+                z, y, x, c = vector_data.shape
+                padded_data = np.zeros((z, y, x, 4), dtype=vector_data.dtype)
+                padded_data[:, :, :, :c] = vector_data
+                
+                # Set alpha channel to max value for visibility
+                if num_channels < 4:
+                    padded_data[:, :, :, 3] = np.iinfo(vector_data.dtype).max if np.issubdtype(vector_data.dtype, np.integer) else 1.0
+                
+                vector_data = padded_data
+                logging.info(f"Padded {num_channels} channels to RGBA (4 channels)")
+            
+            node_name = f"IMS_RGBA_Volume_res{resolutionLevelIndex}"
+            self.add_image_as_volume_node(vector_data, node_name, spacing_xyz, origin_xyz, is_vector=True)
+            logging.info(f"Created vector volume (RGBA): {node_name}")
+            
+        else:
+            # More than 4 channels - create individual scalar volumes for each channel
+            logging.info(f"Creating {num_channels} individual scalar volumes (>4 channels)")
+            for ch_idx in range(num_channels):
+                # Extract individual channel using numpy slicing
+                # Syntax: ims_file[resolution, timepoint, channel_index, :, :, :]
+                channel_data_zyx = ims_file[resolutionLevelIndex, timepoint, ch_idx, :, :, :]
+                
+                node_name = f"IMS_Channel{ch_idx}_res{resolutionLevelIndex}"
+                self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, is_vector=False)
+                logging.info(f"Created scalar volume for channel {ch_idx}: {node_name}")
 
     if enableScreenshots:
       self.takeScreenshot('ImarisReader-Start','MyScreenshot',-1)
