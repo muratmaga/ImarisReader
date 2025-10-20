@@ -339,22 +339,32 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
             # We need to transpose from (C, Z, Y, X) to (Z, Y, X, C)
             vector_data = np.transpose(all_channels_data, (1, 2, 3, 0))
             
-            # If we have fewer than 4 channels, pad with zeros to make RGBA
-            if num_channels < 4:
-                z, y, x, c = vector_data.shape
-                padded_data = np.zeros((z, y, x, 4), dtype=vector_data.dtype)
-                padded_data[:, :, :, :c] = vector_data
+            logging.info(f"Original data type: {vector_data.dtype}, range: [{vector_data.min()}, {vector_data.max()}]")
+            
+            # Convert to uint8 and normalize to 0-255 range for better display
+            # This helps with window/level settings in Slicer
+            vector_data_normalized = np.zeros((*vector_data.shape[:3], 4), dtype=np.uint8)
+            
+            for ch_idx in range(num_channels):
+                channel = vector_data[:, :, :, ch_idx].astype(np.float32)
+                ch_min = channel.min()
+                ch_max = channel.max()
                 
-                # Set alpha channel to max value for visibility
-                if num_channels < 4:
-                    padded_data[:, :, :, 3] = np.iinfo(vector_data.dtype).max if np.issubdtype(vector_data.dtype, np.integer) else 1.0
+                if ch_max > ch_min:
+                    # Normalize each channel to 0-255 range
+                    channel_normalized = 255.0 * (channel - ch_min) / (ch_max - ch_min)
+                else:
+                    channel_normalized = channel
                 
-                vector_data = padded_data
-                logging.info(f"Padded {num_channels} channels to RGBA (4 channels)")
+                vector_data_normalized[:, :, :, ch_idx] = channel_normalized.astype(np.uint8)
+                logging.info(f"Channel {ch_idx}: normalized from [{ch_min}, {ch_max}] to [0, 255]")
+            
+            # Set alpha channel to 255 (full opacity) for visibility
+            vector_data_normalized[:, :, :, 3] = 255
             
             node_name = f"IMS_RGBA_Volume_res{resolutionLevelIndex}"
-            self.add_image_as_volume_node(vector_data, node_name, spacing_xyz, origin_xyz, is_vector=True)
-            logging.info(f"Created vector volume (RGBA): {node_name}")
+            self.add_image_as_volume_node(vector_data_normalized, node_name, spacing_xyz, origin_xyz, is_vector=True)
+            logging.info(f"Created vector volume (RGBA): {node_name} with uint8 normalized data")
             
         else:
             # More than 4 channels - create individual scalar volumes for each channel
