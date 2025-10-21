@@ -334,37 +334,18 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
             logging.info(f"Created scalar volume: {node_name}")
             
         elif num_channels <= 4:
-            # Multi-channel (2-4 channels) - create vector volume (RGBA)
+            # Multi-channel (2-4 channels) - create vector volume
             # Slicer vector volumes expect shape (Z, Y, X, Components)
             # We need to transpose from (C, Z, Y, X) to (Z, Y, X, C)
             vector_data = np.transpose(all_channels_data, (1, 2, 3, 0))
             
             logging.info(f"Original data type: {vector_data.dtype}, range: [{vector_data.min()}, {vector_data.max()}]")
             
-            # Convert to uint8 and normalize to 0-255 range for better display
-            # This helps with window/level settings in Slicer
-            vector_data_normalized = np.zeros((*vector_data.shape[:3], 4), dtype=np.uint8)
-            
-            for ch_idx in range(num_channels):
-                channel = vector_data[:, :, :, ch_idx].astype(np.float32)
-                ch_min = channel.min()
-                ch_max = channel.max()
-                
-                if ch_max > ch_min:
-                    # Normalize each channel to 0-255 range
-                    channel_normalized = 255.0 * (channel - ch_min) / (ch_max - ch_min)
-                else:
-                    channel_normalized = channel
-                
-                vector_data_normalized[:, :, :, ch_idx] = channel_normalized.astype(np.uint8)
-                logging.info(f"Channel {ch_idx}: normalized from [{ch_min}, {ch_max}] to [0, 255]")
-            
-            # Set alpha channel to 255 (full opacity) for visibility
-            vector_data_normalized[:, :, :, 3] = 255
-            
-            node_name = f"IMS_RGBA_Volume_res{resolutionLevelIndex}"
-            self.add_image_as_volume_node(vector_data_normalized, node_name, spacing_xyz, origin_xyz, is_vector=True)
-            logging.info(f"Created vector volume (RGBA): {node_name} with uint8 normalized data")
+            # Preserve original data type - no conversion to uint8
+            # Keep only the actual channels, don't add alpha channel
+            node_name = f"IMS_Volume_res{resolutionLevelIndex}"
+            self.add_image_as_volume_node(vector_data, node_name, spacing_xyz, origin_xyz, is_vector=True)
+            logging.info(f"Created vector volume: {node_name} with {num_channels} channels, original data type: {vector_data.dtype}")
             
         else:
             # More than 4 channels - create individual scalar volumes for each channel
