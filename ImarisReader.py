@@ -4,19 +4,51 @@ import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 import logging
 import numpy as np
+import importlib
 
-# Attempt to import the required library, with installation instructions if it fails.
-try:
-    from imaris_ims_file_reader.ims import ims
-    import h5py
-except ImportError:
-    slicer.util.errorDisplay(
-        "The 'imaris-ims-file-reader' or 'h5py' library is required. Please install them by opening the Python Interactor "
-        "(View -> Python Interactor) and running:\n\n"
-        "slicer.util.pip_install('imaris-ims-file-reader h5py')"
+_DEPENDENCIES_INITIALIZED = False
+
+
+def _ensure_dependencies_installed():
+  global _DEPENDENCIES_INITIALIZED
+  if _DEPENDENCIES_INITIALIZED:
+    return
+
+  required_packages = {
+    "imaris_ims_file_reader.ims": "imaris-ims-file-reader",
+    "h5py": "h5py",
+  }
+
+  missing_packages = []
+  for module_name, pip_name in required_packages.items():
+    try:
+      importlib.import_module(module_name)
+    except ImportError:
+      missing_packages.append(pip_name)
+
+  if missing_packages:
+    slicer.util.showStatusMessage(
+      f"Installing Python packages: {' '.join(missing_packages)}", 5000
     )
-    # Raise the error again to stop the module from loading incorrectly
-    raise
+    try:
+      slicer.util.pip_install(' '.join(missing_packages))
+    except Exception as install_error:
+      slicer.util.errorDisplay(
+        "Failed to install required Python packages: "
+        + ' '.join(missing_packages)
+        + f"\n{install_error}"
+      )
+      raise
+
+  for module_name in required_packages.keys():
+    importlib.import_module(module_name)
+
+  _DEPENDENCIES_INITIALIZED = True
+
+
+_ensure_dependencies_installed()
+from imaris_ims_file_reader.ims import ims
+import h5py
 
 #
 # ImarisReader
@@ -221,6 +253,22 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
     
     return v_node
 
+  def show_volume_in_slice_views(self, volume_node):
+    """
+    Makes the volume visible and centers it in all slice views.
+    """
+    # Set the volume as the background in slice views
+    slicer.util.setSliceViewerLayers(background=volume_node)
+    
+    # Center the volume in slice views
+    slicer.util.resetSliceViews()
+    
+    # Fit the slices to the volume
+    layoutManager = slicer.app.layoutManager()
+    for sliceViewName in layoutManager.sliceViewNames():
+      sliceWidget = layoutManager.sliceWidget(sliceViewName)
+      sliceWidget.sliceController().fitSliceToBackground()
+
   def takeScreenshot(self,name,description,type=-1):
     slicer.util.delayDisplay('Take screenshot %s\nPress OK to continue' % name)
     lm = slicer.app.layoutManager()
@@ -311,6 +359,8 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
     
     logging.info(f"Extracted data shape (C, Z, Y, X): {all_channels_data.shape}")
     
+    first_volume_node = None
+    
     if splitChannels:
         # Split channels mode - create individual scalar volumes for each channel
         logging.info(f"Split Channels mode: Creating {num_channels} individual scalar volumes")
@@ -320,8 +370,10 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
             channel_data_zyx = ims_file[resolutionLevelIndex, timepoint, ch_idx, :, :, :]
             
             node_name = f"Channel_{ch_idx}"
-            self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, 
+            v_node = self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, 
                                          is_vector=False, parent_folder=parent_folder)
+            if first_volume_node is None:
+                first_volume_node = v_node
             logging.info(f"Created scalar volume for channel {ch_idx}: {node_name}")
     
     else:
@@ -330,41 +382,22 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
             # Single channel - create scalar volume
             channel_data_zyx = all_channels_data[0, :, :, :]  # Remove channel dimension
             node_name = f"IMS_Volume_res{resolutionLevelIndex}"
-            self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, is_vector=False)
+            first_volume_node = self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, is_vector=False)
             logging.info(f"Created scalar volume: {node_name}")
             
         elif num_channels <= 4:
-            # Multi-channel (2-4 channels) - create vector volume (RGBA)
+            # Multi-channel (2-4 channels) - create vector volume
             # Slicer vector volumes expect shape (Z, Y, X, Components)
             # We need to transpose from (C, Z, Y, X) to (Z, Y, X, C)
             vector_data = np.transpose(all_channels_data, (1, 2, 3, 0))
             
             logging.info(f"Original data type: {vector_data.dtype}, range: [{vector_data.min()}, {vector_data.max()}]")
             
-            # Convert to uint8 and normalize to 0-255 range for better display
-            # This helps with window/level settings in Slicer
-            vector_data_normalized = np.zeros((*vector_data.shape[:3], 4), dtype=np.uint8)
-            
-            for ch_idx in range(num_channels):
-                channel = vector_data[:, :, :, ch_idx].astype(np.float32)
-                ch_min = channel.min()
-                ch_max = channel.max()
-                
-                if ch_max > ch_min:
-                    # Normalize each channel to 0-255 range
-                    channel_normalized = 255.0 * (channel - ch_min) / (ch_max - ch_min)
-                else:
-                    channel_normalized = channel
-                
-                vector_data_normalized[:, :, :, ch_idx] = channel_normalized.astype(np.uint8)
-                logging.info(f"Channel {ch_idx}: normalized from [{ch_min}, {ch_max}] to [0, 255]")
-            
-            # Set alpha channel to 255 (full opacity) for visibility
-            vector_data_normalized[:, :, :, 3] = 255
-            
-            node_name = f"IMS_RGBA_Volume_res{resolutionLevelIndex}"
-            self.add_image_as_volume_node(vector_data_normalized, node_name, spacing_xyz, origin_xyz, is_vector=True)
-            logging.info(f"Created vector volume (RGBA): {node_name} with uint8 normalized data")
+            # Preserve original data type - no conversion to uint8
+            # Keep only the actual channels, don't add alpha channel
+            node_name = f"IMS_Volume_res{resolutionLevelIndex}"
+            first_volume_node = self.add_image_as_volume_node(vector_data, node_name, spacing_xyz, origin_xyz, is_vector=True)
+            logging.info(f"Created vector volume: {node_name} with {num_channels} channels, original data type: {vector_data.dtype}")
             
         else:
             # More than 4 channels - create individual scalar volumes for each channel
@@ -375,11 +408,18 @@ class ImarisReaderLogic(ScriptedLoadableModuleLogic):
                 channel_data_zyx = ims_file[resolutionLevelIndex, timepoint, ch_idx, :, :, :]
                 
                 node_name = f"IMS_Channel{ch_idx}_res{resolutionLevelIndex}"
-                self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, is_vector=False)
+                v_node = self.add_image_as_volume_node(channel_data_zyx, node_name, spacing_xyz, origin_xyz, is_vector=False)
+                if first_volume_node is None:
+                    first_volume_node = v_node
                 logging.info(f"Created scalar volume for channel {ch_idx}: {node_name}")
 
     if enableScreenshots:
       self.takeScreenshot('ImarisReader-Start','MyScreenshot',-1)
+
+    # Show the first loaded volume in slice views
+    if first_volume_node is not None:
+      self.show_volume_in_slice_views(first_volume_node)
+      logging.info(f"Centered and displayed volume in slice views: {first_volume_node.GetName()}")
 
     logging.info('Processing completed')
     return True
